@@ -1,234 +1,211 @@
-# Email Sender MCP
+# email-sender-mcp (`mail-outbox-mcp`)
 
-[![MCP](https://img.shields.io/badge/MCP-Compatible-blue)](https://modelcontextprotocol.io)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.6-blue)](https://www.typescriptlang.org)
-[![SendGrid](https://img.shields.io/badge/SendGrid-v8-orange)](https://docs.sendgrid.com)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+MIME email composer, recipient allowlist guard, and local SQLite outbox MCP server with dry-run approval before SMTP send.
 
-MCP server for intelligent email management — tone analysis, thread analysis, reply suggestions, email composition, and SendGrid-powered delivery.
+`email-sender-mcp` prevents AI agents from firing unreviewed or malformed emails. Every outbound message passes through recipient allowlist/denylist rules, CRLF header-injection checks, missing-attachment detection ("see attached" with no file), and accidental credential scrubbing before being composed as RFC 5322 / MIME and staged in a local SQLite outbox with a SHA-256 idempotency key. SMTP dispatch never happens during staging; it requires an explicit approval step (`approve_and_send` with `live=true` or `mail-outbox-mcp approve --live --token <token>`).
 
-## Features
+Zero third-party runtime dependencies. Runs on standard library Python 3.10+.
 
-- **Tone Analysis** — Detects formal, casual, urgent, follow-up, and other tones with sentiment scoring
-- **Thread Analysis** — Analyzes email threads for sentiment trends, unresolved questions, and action items
-- **Reply Suggestions** — Generates context-aware reply recommendations with urgency estimates
-- **Email Composition** — Creates professional emails from intent and key points with tone matching
-- **Smart Send** — Pre-send analysis with subject optimization and sentiment tracking
-- **Email Templates** — Library of templates for follow-ups, thank-yous, escalations, and more
-- **Multi-Provider Support** — Works with SendGrid for reliable email delivery
+## Architecture
 
-## Tools
-
-| Tool | Description |
-|------|-------------|
-| `analyze_tone` | Analyze email tone, sentiment, urgency, and topics |
-| `analyze_thread` | Analyze an email thread for sentiment trends and action items |
-| `suggest_reply` | Get context-aware reply suggestions |
-| `compose_email` | Compose a professional email from intent and key points |
-| `send_email` | Send an email via SendGrid |
+```
+  AI Agent / CLI Caller
+           |
+           v
+  +---------------------------+     JSON-RPC 2.0 over stdio (`serve`)
+  |  mail-outbox-mcp          |     or direct CLI subcommands
+  +-------------+-------------+
+                |
+                v
+  +---------------------------+
+  |  Security & Policy Guard  |  - Domain/address allowlist & denylist
+  |                           |  - Max recipient cap & CRLF header check
+  |                           |  - Missing-attachment detector
+  |                           |  - Credential & secret scrubber
+  +-------------+-------------+
+                |
+                v
+  +---------------------------+
+  |  RFC 5322 MIME Composer   |  - multipart/alternative (plain + HTML)
+  |                           |  - multipart/mixed file attachments
+  |                           |  - Bcc stripped from MIME headers
+  |                           |  - Canonical SHA-256 idempotency key
+  +-------------+-------------+
+                |
+                v
+  +---------------------------+
+  |  Local SQLite Outbox      |  - Deduplicated staged messages
+  |  (~/.mail-outbox-mcp/     |  - Per-message approval_token
+  |   outbox.sqlite3)         |  - Immutable audit_log table
+  +-------------+-------------+
+                |
+        [explicit approval + token + --live]
+                |
+                v
+  +---------------------------+
+  |  SMTP Dispatcher          |  - Dry-run default (no socket opened)
+  |  (STARTTLS / SMTPS)       |  - Live SMTP send only when approved
+  +---------------------------+
+```
 
 ## Installation
 
 ```bash
-npm install email-sender-mcp
+pip install git+https://github.com/amanhammadK/email-sender-mcp.git
 ```
 
-### From Source
+Verify the CLI entrypoint:
 
 ```bash
-git clone https://github.com/your-org/email-sender-mcp.git
-cd email-sender-mcp
-npm install
-npm run build
+mail-outbox-mcp --help
 ```
 
-## Usage
+## Quick Start (CLI)
 
-### MCP Server Configuration
+### 1. Preflight policy check (no outbox write)
+
+```bash
+mail-outbox-mcp --allowlist acme.io check \
+  --from bot@acme.io \
+  --to eng@acme.io \
+  --subject "Q2 deploy summary" \
+  --text "All 42 checks passed."
+```
+
+Sample output:
+
+```text
+Policy check: PASS
+```
+
+### 2. Stage an email into the local SQLite outbox
+
+```bash
+mail-outbox-mcp --allowlist acme.io stage \
+  --from bot@acme.io \
+  --to eng@acme.io \
+  --bcc audit@acme.io \
+  --subject "Release v1.4.0" \
+  --text "Deployed cleanly. Build log had AKIAIOSFODNN7EXAMPLE." \
+  --html "<p>Deployed cleanly.</p>"
+```
+
+Sample output:
+
+```text
+Staged message: msg_4f91c2a7e3b0
+  Status:          staged
+  Idempotency key: 8d2f4e901a7e5c3b...
+  Approval token:  9b7a2c61f0e84d31a5c2f90e
+  MIME SHA-256:    c34b8a1f02d47b99...
+  Recipients:      eng@acme.io
+  Redactions:      1 credential(s) scrubbed
+  [WARNING] credential_detected: Detected and redacted 1 potential credential(s) (aws_access_key)
+```
+
+Re-running the exact same command returns the existing record with `Deduplicated existing message` instead of queuing a duplicate email.
+
+### 3. Inspect, dry-run approve, and live send
+
+```bash
+# Inspect staged bodies, redactions, and raw MIME
+mail-outbox-mcp show msg_4f91c2a7e3b0 --raw-mime
+
+# Dry-run approval (default: validates envelope without connecting to SMTP)
+mail-outbox-mcp approve msg_4f91c2a7e3b0
+
+# Live SMTP dispatch (requires explicit --live and matching --token)
+export SMTP_HOST=smtp.example.com
+export SMTP_PORT=587
+export SMTP_USER=bot@acme.io
+export SMTP_PASSWORD=app-password
+mail-outbox-mcp approve msg_4f91c2a7e3b0 \
+  --token 9b7a2c61f0e84d31a5c2f90e \
+  --approved-by aman \
+  --live
+```
+
+## MCP Server Usage
+
+Start the stdio JSON-RPC 2.0 MCP server:
+
+```bash
+mail-outbox-mcp --allowlist acme.io --denylist noreply@acme.io serve
+```
+
+Example MCP client configuration (`claude_desktop_config.json` or compatible hosts):
 
 ```json
 {
   "mcpServers": {
-    "email": {
-      "command": "node",
-      "args": ["path/to/email-sender-mcp/dist/index.js"],
+    "mail-outbox": {
+      "command": "mail-outbox-mcp",
+      "args": ["--allowlist", "acme.io", "serve"],
       "env": {
-        "SENDGRID_API_KEY": "your-api-key",
-        "SENDGRID_FROM_EMAIL": "noreply@yourdomain.com",
-        "SENDER_NAME": "Your Name"
+        "MAIL_OUTBOX_DB": "/path/to/outbox.sqlite3",
+        "SMTP_HOST": "smtp.acme.io",
+        "SMTP_PORT": "587",
+        "SMTP_USER": "bot@acme.io",
+        "SMTP_PASSWORD": "app-password"
       }
     }
   }
 }
 ```
 
-### Analyze Email Tone
+### MCP Tools
 
-```typescript
-const result = await client.callTool({
-  name: "analyze_tone",
-  arguments: {
-    email: "Hi team, just following up on the Q3 report. Could you please send the updated figures by EOD? This is time-sensitive."
-  }
-});
+| Tool | Read-Only | Destructive | Purpose |
+| --- | --- | --- | --- |
+| `check_email_policy` | Yes | No | Run allowlist/denylist, attachment, header, and secret checks without writing to SQLite |
+| `stage_email` | No | No | Validate, scrub secrets, compose RFC MIME, and stage in SQLite with SHA-256 idempotency |
+| `list_outbox` | Yes | No | List outbox messages filtered by status (`staged`, `sent`, `cancelled`, `failed`) |
+| `inspect_email` | Yes | No | Return full message metadata, bodies, redactions, findings, audit trail, and optional raw MIME |
+| `approve_and_send` | No | Yes | Dry-run validate by default (`live=false`); dispatch via SMTP only with `live=true` and `approval_token` |
+| `cancel_email` | No | No | Permanently cancel a staged message so it cannot be sent |
+| `outbox_audit_log` | Yes | No | Query immutable outbox audit events |
 
-// Returns:
-// {
-//   "tone": ["follow-up", "time-sensitive"],
-//   "followUpDetected": true,
-//   "actionRequired": true,
-//   "urgency": "high",
-//   "keyTopics": ["project", "timeline"],
-//   "sentimentScore": 0.65,
-//   "formalityScore": 0.55
-// }
-```
+## CLI Reference
 
-### Compose an Email
+### Global Flags
 
-```typescript
-const result = await client.callTool({
-  name: "compose_email",
-  arguments: {
-    intent: "follow_up",
-    keyPoints: [
-      "Review the attached proposal",
-      "Budget approval needed by Friday",
-      "Schedule a 30-min call to discuss"
-    ],
-    tone: "professional",
-    recipientName: "Sarah",
-    senderName: "John"
-  }
-});
-```
+| Flag | Environment Variable | Description |
+| --- | --- | --- |
+| `--db PATH` | `MAIL_OUTBOX_DB` | SQLite outbox path (default: `~/.mail-outbox-mcp/outbox.sqlite3`) |
+| `--policy PATH` | `MAIL_OUTBOX_POLICY_FILE` | JSON policy file (`allowlist`, `denylist`, `max_recipients`, `max_attachment_bytes`, `block_missing_attachment`, `scrub_mode`) |
+| `--allowlist RULES` | `MAIL_OUTBOX_ALLOWLIST` | Allowed recipient domains (`acme.io`, `*.acme.io`) or exact addresses |
+| `--denylist RULES` | `MAIL_OUTBOX_DENYLIST` | Denied recipient domains or addresses (always overrides allowlist) |
+| `--max-recipients N` | `MAIL_OUTBOX_MAX_RECIPIENTS` | Maximum total recipients (`to + cc + bcc`, default: `25`) |
+| `--scrub-mode MODE` | `MAIL_OUTBOX_SCRUB_MODE` | Credential handling: `redact` (default), `block`, or `off` |
 
-### Analyze Email Thread
+### Subcommands
 
-```typescript
-const result = await client.callTool({
-  name: "analyze_thread",
-  arguments: {
-    emails: [
-      "First email in the thread...",
-      "Reply 1...",
-      "Reply 2..."
-    ]
-  }
-});
+| Subcommand | Description |
+| --- | --- |
+| `check` | Run policy, attachment, and credential checks without writing to SQLite |
+| `stage` | Compose MIME and stage message in the local outbox |
+| `list` | List outbox records (`--status`, `--limit`, `--json`) |
+| `show <id>` | Inspect a message (`--raw-mime`, `--json`) |
+| `approve <id>` | Dry-run approve by default; add `--live --token <token>` for SMTP send |
+| `cancel <id>` | Cancel a staged message (`--reason`, `--json`) |
+| `audit` | View audit log entries (`--message-id`, `--limit`, `--json`) |
+| `serve` | Run the stdio JSON-RPC 2.0 MCP server |
 
-// Returns sentiment trends, unresolved questions, and action items
-```
+### Exit Codes
 
-### Send Email
+- `0`: Success
+- `1`: Runtime error (message not found, invalid approval token, already sent/cancelled, SMTP failure)
+- `2`: Validation or policy violation error (blocked recipient, header injection, missing attachment, malformed input)
 
-```typescript
-const result = await client.callTool({
-  name: "send_email",
-  arguments: {
-    to: "recipient@example.com",
-    subject: "Q3 Report - Action Required",
-    body: "Dear Team,\n\nPlease find the Q3 report attached...",
-    isHtml: false
-  }
-});
-```
-
-## Tone Detection
-
-The tone analyzer detects multiple dimensions:
-
-| Tone | Detection Method |
-|------|-----------------|
-| **Formal** | Formal keywords (dear, sincerely, respectfully) |
-| **Casual** | Casual keywords (hey, cheers, no worries) |
-| **Urgent** | Urgency indicators (ASAP, immediately, critical) |
-| **Follow-up** | Follow-up patterns (circling back, checking in) |
-| **Enthusiastic** | Exclamation marks, positive adjectives |
-| **Detailed** | Long average sentence length |
-| **Concise** | Short average sentence length |
-
-## Email Templates
-
-### Available Templates
-
-| Purpose | Variants |
-|---------|----------|
-| Follow-up | Professional, Friendly, Urgent |
-| Thank You | Professional, Casual |
-| Introduction | Professional |
-| Request | Professional, Direct |
-| Reminder | Professional, Gentle |
-| Escalation | Formal |
-
-### Template Variables
-
-Templates support the following placeholders:
-
-- `{topic}` — Subject matter
-- `{recipient_name}` — Recipient's name
-- `{sender_name}` — Sender's name
-- `{action}` — Specific action taken
-- `{deadline}` — Time constraint
-- `{request_details}` — Detailed request information
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────┐
-│             MCP Client (IDE/Agent)          │
-└──────────────────┬──────────────────────────┘
-                   │
-                   ▼
-┌─────────────────────────────────────────────┐
-│           Email Sender MCP Server           │
-│  ┌────────────┐ ┌────────────┐ ┌─────────┐ │
-│  │   analyze   │ │  compose   │ │  send   │ │
-│  │   tone/     │ │  email     │ │  email  │ │
-│  │   thread    │ │            │ │         │ │
-│  └──────┬─────┘ └──────┬─────┘ └────┬────┘ │
-│         │              │             │      │
-│         ▼              ▼             ▼      │
-│  ┌──────────────────────────────────────┐   │
-│  │         Analysis Engine              │   │
-│  │  • Keyword detection                 │   │
-│  │  • Sentiment scoring                 │   │
-│  │  • Topic extraction                  │   │
-│  │  • Urgency estimation                │   │
-│  └──────────────────────────────────────┘   │
-│                    │                        │
-│                    ▼                        │
-│  ┌──────────────────────────────────────┐   │
-│  │        SendGrid Integration          │   │
-│  │  • Email delivery                    │   │
-│  │  • Template rendering                │   │
-│  │  • Delivery tracking                 │   │
-│  └──────────────────────────────────────┘   │
-└─────────────────────────────────────────────┘
-```
-
-## Environment Variables
-
-| Variable | Description | Required |
-|----------|-------------|----------|
-| `SENDGRID_API_KEY` | SendGrid API key | Yes (for sending) |
-| `SENDGRID_FROM_EMAIL` | Default sender email | Yes (for sending) |
-| `SENDER_NAME` | Default sender name | No |
-
-## Sentiment Scoring
-
-The sentiment engine uses keyword-based scoring:
-
-- **Positive keywords**: great, excellent, wonderful, thank, appreciate, happy
-- **Negative keywords**: bad, terrible, frustrated, disappointed, unacceptable
-- **Score**: 0.0 (all negative) to 1.0 (all positive), 0.5 = neutral
-
-## Testing
+## Development & Testing
 
 ```bash
-npm test
+pip install -e ".[dev]"
+ruff check src tests
+ruff format --check src tests
+pytest
 ```
 
 ## License
 
-MIT
+MIT License. See [LICENSE](LICENSE).
